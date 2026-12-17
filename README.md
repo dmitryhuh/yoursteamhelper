@@ -1,36 +1,46 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# YourSteamHelper
 
-## Getting Started
+Скидки Steam в нужной валюте, сравнение цен по регионам, сохранённые игры и библиотека аккаунта.
 
-First, run the development server:
+## Запуск
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+1. `npm install`
+2. Скопируй `.env.example` в `.env.local` и заполни `APP_URL`, `STEAM_API_KEY`, `SESSION_SECRET`.
+3. `npm run dev` → http://localhost:3000
+
+Ключи никогда не кладём в `NEXT_PUBLIC_*` и не коммитим `.env.local`.
+
+## Что умеет
+
+- **Регион магазина** (UA, US, EU, PL, GB, KZ, BR, CA, AU): цены берутся из Steam Store для выбранной страны.
+- **Конвертация «≈»**: любая цена показывается дополнительно в выбранной валюте по рыночному курсу.
+- **Сравнение регионов** (кнопка с графиком в строке игры): где игра дешевле всего, в % к твоему региону.
+- **Фильтры**: минимальная скидка, платформа, «скрыть игры из моей библиотеки» (после входа через Steam).
+- **Сохранённые игры** (`/saved`): текущие цены даже если скидки сейчас нет; «on sale now».
+- **Профиль** (`/profile`): библиотека, общее время, «никогда не запускал».
+
+## Структура
+
+```
+app/
+  api/
+    auth/steam, auth/steam/callback, auth/logout   Steam OpenID вход/выход
+    me, me/games                                   профиль и библиотека (кэш 1–2 мин)
+    deals?cc=ua                                    лента скидок (кэш 10 мин)
+    prices?cc=ua&ids=1,2,3                         цены для сохранённых игр
+    compare?appid=1091500                          цены по всем регионам
+    rates                                          курсы валют (кэш 1 час)
+  components/   Providers, SiteHeader, PageShell, GameRow, CompareModal, RegionBar, Icon, SteamAccount
+  page.tsx      скидки        saved/page.tsx   сохранённые        profile/page.tsx   профиль
+  ui.css        стили обновления (подключается после globals.css)
+lib/
+  regions.ts  money.ts  types.ts  utils.ts  seed-games.ts
+  steam-store.ts  cache.ts  errors.ts  steam-session.ts
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Заметки
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
-
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
-
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- Кэш — в памяти процесса (`lib/cache.ts`). При нескольких серверах/serverless заменить на Redis/KV.
+- Цены Steam приходят в минорных единицах (копейки/центы) — делим на 100 в `lib/money.ts`.
+- Курсы: open.er-api.com (бесплатно, нужна ссылка на ExchangeRate-API — она в футере).
+- Steam может ограничивать покупку регионом аккаунта: сравнение цен — справочное.

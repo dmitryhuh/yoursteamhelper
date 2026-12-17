@@ -1,0 +1,3328 @@
+================================================================
+Files
+================================================================
+
+================
+File: app/api/auth/logout/route.ts
+================
+import { NextResponse } from "next/server";
+import { getAppUrl, STEAM_SESSION_COOKIE } from "@/lib/steam-session";
+export async function POST() {
+  const appUrl = getAppUrl();
+  const response = NextResponse.json({ ok: true });
+  response.cookies.set(STEAM_SESSION_COOKIE, "", {
+    httpOnly: true,
+    secure: appUrl.startsWith("https:
+    sameSite: "lax",
+    path: "/",
+    maxAge: 0,
+  });
+  response.headers.set("Cache-Control", "no-store");
+  return response;
+}
+
+================
+File: app/api/auth/steam/callback/route.ts
+================
+import { NextRequest, NextResponse } from "next/server";
+import {
+  createSteamSessionToken,
+  getAppUrl,
+  steamOpenIdEndpoint,
+  STEAM_SESSION_COOKIE,
+  STEAM_STATE_COOKIE,
+} from "@/lib/steam-session";
+const OPENID_NS = "http://specs.openid.net/auth/2.0";
+const STEAM_ID_PATTERN = /^https?:\/\/steamcommunity\.com\/openid\/id\/(\d{17})$/;
+function redirectWithError(appUrl: string, code: string) {
+  const response = NextResponse.redirect(new URL(`/?steam_error=${encodeURIComponent(code)}`, appUrl));
+  response.cookies.set(STEAM_STATE_COOKIE, "", {
+    httpOnly: true,
+    secure: appUrl.startsWith("https:
+    sameSite: "lax",
+    path: "/",
+    maxAge: 0,
+  });
+  return response;
+}
+export async function GET(request: NextRequest) {
+  const appUrl = getAppUrl();
+  const params = request.nextUrl.searchParams;
+  const returnedState = params.get("state");
+  const savedState = request.cookies.get(STEAM_STATE_COOKIE)?.value;
+  if (!returnedState || !savedState || returnedState !== savedState) {
+    return redirectWithError(appUrl, "invalid_state");
+  }
+  if (params.get("openid.mode") === "cancel") {
+    return redirectWithError(appUrl, "cancelled");
+  }
+  if (
+    params.get("openid.ns") !== OPENID_NS ||
+    params.get("openid.mode") !== "id_res" ||
+    params.get("openid.op_endpoint") !== steamOpenIdEndpoint()
+  ) {
+    return redirectWithError(appUrl, "invalid_response");
+  }
+  const expectedReturnTo = new URL("/api/auth/steam/callback", appUrl);
+  expectedReturnTo.searchParams.set("state", savedState);
+  if (params.get("openid.return_to") !== expectedReturnTo.toString()) {
+    return redirectWithError(appUrl, "invalid_return_url");
+  }
+  const claimedId = params.get("openid.claimed_id") || "";
+  const identity = params.get("openid.identity") || "";
+  const claimedMatch = claimedId.match(STEAM_ID_PATTERN);
+  const signedFields = (params.get("openid.signed") || "").split(",");
+  const requiredSignedFields = [
+    "op_endpoint",
+    "claimed_id",
+    "identity",
+    "return_to",
+    "response_nonce",
+    "assoc_handle",
+  ];
+  if (
+    !claimedMatch ||
+    claimedId !== identity ||
+    !params.get("openid.sig") ||
+    requiredSignedFields.some((field) => !signedFields.includes(field))
+  ) {
+    return redirectWithError(appUrl, "invalid_identity");
+  }
+  const verificationBody = new URLSearchParams();
+  for (const [key, value] of params.entries()) {
+    if (key.startsWith("openid.")) verificationBody.append(key, value);
+  }
+  verificationBody.set("openid.mode", "check_authentication");
+  let verificationText = "";
+  try {
+    const verification = await fetch(steamOpenIdEndpoint(), {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "text/plain" },
+      body: verificationBody,
+      cache: "no-store",
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!verification.ok) return redirectWithError(appUrl, "steam_verification_failed");
+    verificationText = await verification.text();
+  } catch {
+    return redirectWithError(appUrl, "steam_unreachable");
+  }
+  if (!verificationText.includes("is_valid:true")) {
+    return redirectWithError(appUrl, "assertion_rejected");
+  }
+  const steamId = claimedMatch[1];
+  let sessionToken: string;
+  try {
+    sessionToken = createSteamSessionToken(steamId);
+  } catch {
+    return redirectWithError(appUrl, "server_configuration");
+  }
+  const response = NextResponse.redirect(new URL("/profile", appUrl));
+  const secure = appUrl.startsWith("https://");
+  response.cookies.set(STEAM_SESSION_COOKIE, sessionToken, {
+    httpOnly: true,
+    secure,
+    sameSite: "lax",
+    path: "/",
+    maxAge: 60 * 60 * 24 * 30,
+  });
+  response.cookies.set(STEAM_STATE_COOKIE, "", {
+    httpOnly: true,
+    secure,
+    sameSite: "lax",
+    path: "/",
+    maxAge: 0,
+  });
+  return response;
+}
+
+================
+File: app/api/auth/steam/route.ts
+================
+import { randomBytes } from "node:crypto";
+import { NextResponse } from "next/server";
+import { getAppUrl, steamOpenIdEndpoint, STEAM_STATE_COOKIE } from "@/lib/steam-session";
+export async function GET() {
+  const appUrl = getAppUrl();
+  const state = randomBytes(32).toString("hex");
+  const returnTo = new URL("/api/auth/steam/callback", appUrl);
+  returnTo.searchParams.set("state", state);
+  const loginUrl = new URL(steamOpenIdEndpoint());
+  loginUrl.searchParams.set("openid.ns", "http://specs.openid.net/auth/2.0");
+  loginUrl.searchParams.set("openid.mode", "checkid_setup");
+  loginUrl.searchParams.set("openid.return_to", returnTo.toString());
+  loginUrl.searchParams.set("openid.realm", `${appUrl}/`);
+  loginUrl.searchParams.set(
+    "openid.identity",
+    "http://specs.openid.net/auth/2.0/identifier_select"
+  );
+  loginUrl.searchParams.set(
+    "openid.claimed_id",
+    "http://specs.openid.net/auth/2.0/identifier_select"
+  );
+  const response = NextResponse.redirect(loginUrl);
+  response.cookies.set(STEAM_STATE_COOKIE, state, {
+    httpOnly: true,
+    secure: appUrl.startsWith("https://"),
+    sameSite: "lax",
+    path: "/",
+    maxAge: 10 * 60,
+  });
+  return response;
+}
+
+================
+File: app/api/me/games/route.ts
+================
+import { NextRequest, NextResponse } from "next/server";
+import {
+  getSteamApiKey,
+  readSteamSessionToken,
+  STEAM_SESSION_COOKIE,
+} from "@/lib/steam-session";
+export async function GET(request: NextRequest) {
+  const session = readSteamSessionToken(request.cookies.get(STEAM_SESSION_COOKIE)?.value);
+  if (!session) {
+    return NextResponse.json({ authenticated: false }, { status: 401, headers: { "Cache-Control": "no-store" } });
+  }
+  try {
+    const apiUrl = new URL("https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/");
+    apiUrl.searchParams.set("key", getSteamApiKey());
+    apiUrl.searchParams.set("steamid", session.steamId);
+    apiUrl.searchParams.set("include_appinfo", "true");
+    apiUrl.searchParams.set("include_played_free_games", "true");
+    const upstream = await fetch(apiUrl, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!upstream.ok) {
+      return NextResponse.json(
+        { error: "steam_library_unavailable" },
+        { status: 502, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    const data = (await upstream.json()) as {
+      response?: {
+        game_count?: number;
+        games?: Array<{
+          appid?: number;
+          name?: string;
+          playtime_forever?: number;
+          playtime_2weeks?: number;
+          img_icon_url?: string;
+        }>;
+      };
+    };
+    const responseData = data.response;
+    const hasVisibleLibrary = Array.isArray(responseData?.games);
+    const games = (responseData?.games || [])
+      .filter((game) => typeof game.appid === "number")
+      .map((game) => ({
+        appId: game.appid as number,
+        name: typeof game.name === "string" ? game.name : `App ${game.appid}`,
+        playtimeForever: typeof game.playtime_forever === "number" ? game.playtime_forever : 0,
+        playtimeTwoWeeks: typeof game.playtime_2weeks === "number" ? game.playtime_2weeks : 0,
+        icon: typeof game.img_icon_url === "string" && game.img_icon_url
+          ? `https://media.steampowered.com/steamcommunity/public/images/apps/${game.appid}/${game.img_icon_url}.jpg`
+          : "",
+      }))
+      .sort((a, b) => b.playtimeForever - a.playtimeForever);
+    return NextResponse.json(
+      {
+        visible: hasVisibleLibrary,
+        gameCount: typeof responseData?.game_count === "number" ? responseData.game_count : games.length,
+        games,
+      },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  } catch (error) {
+    const message = error instanceof Error && error.message.includes("STEAM_API_KEY")
+      ? "steam_api_key_missing"
+      : "steam_library_request_failed";
+    return NextResponse.json(
+      { error: message },
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+}
+
+================
+File: app/api/me/route.ts
+================
+import { NextRequest, NextResponse } from "next/server";
+import {
+  getSteamApiKey,
+  readSteamSessionToken,
+  STEAM_SESSION_COOKIE,
+} from "@/lib/steam-session";
+export async function GET(request: NextRequest) {
+  const session = readSteamSessionToken(request.cookies.get(STEAM_SESSION_COOKIE)?.value);
+  if (!session) {
+    return NextResponse.json({ authenticated: false }, { status: 401, headers: { "Cache-Control": "no-store" } });
+  }
+  try {
+    const apiUrl = new URL("https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/");
+    apiUrl.searchParams.set("key", getSteamApiKey());
+    apiUrl.searchParams.set("steamids", session.steamId);
+    const upstream = await fetch(apiUrl, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!upstream.ok) {
+      return NextResponse.json(
+        { authenticated: true, error: "steam_profile_unavailable", steamId: session.steamId },
+        { status: 502, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    const data = (await upstream.json()) as {
+      response?: { players?: Array<Record<string, unknown>> };
+    };
+    const player = data.response?.players?.[0];
+    if (!player) {
+      return NextResponse.json(
+        { authenticated: true, error: "steam_profile_not_found", steamId: session.steamId },
+        { status: 502, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    return NextResponse.json(
+      {
+        authenticated: true,
+        profile: {
+          steamId: session.steamId,
+          personaName: typeof player.personaname === "string" ? player.personaname : "Steam user",
+          avatar: typeof player.avatarfull === "string" ? player.avatarfull : "",
+          profileUrl: typeof player.profileurl === "string" ? player.profileurl : `https://steamcommunity.com/profiles/${session.steamId}/`,
+          personaState: typeof player.personastate === "number" ? player.personastate : 0,
+          visibilityState: typeof player.communityvisibilitystate === "number" ? player.communityvisibilitystate : 0,
+        },
+      },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  } catch (error) {
+    const message = error instanceof Error && error.message.includes("STEAM_API_KEY")
+      ? "steam_api_key_missing"
+      : "steam_profile_request_failed";
+    return NextResponse.json(
+      { authenticated: true, error: message, steamId: session.steamId },
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+}
+
+================
+File: app/components/SteamAccount.module.css
+================
+.account {
+  position: relative;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+.loginButton {
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 13px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+.loginButton:hover {
+  color: var(--text-main);
+  border-color: var(--border-strong);
+  background: rgba(255, 255, 255, 0.07);
+}
+.accountSkeleton {
+  width: 142px;
+  height: 36px;
+  display: block;
+  margin-left: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: linear-gradient(90deg, var(--bg-card) 0%, var(--bg-card-hover) 50%, var(--bg-card) 100%);
+  background-size: 200% 100%;
+  animation: account-loading 1.35s ease-in-out infinite;
+}
+.accountTrigger {
+  min-height: 40px;
+  max-width: 220px;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 3px 9px 3px 4px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-main);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.accountTrigger:hover,
+.accountTriggerOpen {
+  border-color: var(--border);
+  background: rgba(255, 255, 255, 0.045);
+}
+.avatar,
+.avatarFallback {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  display: block;
+  border-radius: 6px;
+  object-fit: cover;
+  background: var(--bg-pill);
+}
+.accountName {
+  max-width: 132px;
+  overflow: hidden;
+  color: var(--text-main);
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chevron {
+  display: inline-flex;
+  color: var(--text-dim);
+  transition: transform 0.15s ease;
+}
+.accountTriggerOpen .chevron {
+  transform: rotate(180deg);
+}
+.dropdown {
+  position: absolute;
+  top: calc(100% + 9px);
+  right: 0;
+  z-index: 50;
+  width: 252px;
+  padding: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: #171a20;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.38);
+  animation: dropdown-enter 0.12s ease-out both;
+}
+.dropdownIdentity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 7px 10px;
+}
+.dropdownAvatar,
+.dropdownAvatarFallback {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
+  border-radius: 7px;
+  object-fit: cover;
+  background: var(--bg-pill);
+}
+.dropdownIdentityText {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.dropdownIdentityText strong {
+  overflow: hidden;
+  color: var(--text-main);
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dropdownIdentityText span {
+  color: var(--text-dim);
+  font-size: 11px;
+}
+.dropdownRule {
+  height: 1px;
+  margin: 4px 0;
+  background: var(--border);
+}
+.dropdownLink,
+.signOutButton {
+  width: 100%;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: color 0.12s ease, background-color 0.12s ease;
+}
+.dropdownLink:hover,
+.signOutButton:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.055);
+  color: var(--text-main);
+}
+.signOutButton:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+.logoutError {
+  margin: 7px 8px;
+  color: #fca5a5;
+  font-size: 11px;
+  line-height: 1.4;
+}
+@keyframes dropdown-enter {
+  from { opacity: 0; transform: translateY(-3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes account-loading {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
+}
+@media (max-width: 640px) {
+  .accountName {
+    display: none;
+  }
+  .accountTrigger {
+    padding-right: 6px;
+    gap: 5px;
+  }
+  .loginButton {
+    width: 38px;
+    min-width: 38px;
+    padding: 0;
+    overflow: hidden;
+    font-size: 0;
+  }
+  .loginButton svg {
+    flex: 0 0 17px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .accountSkeleton,
+  .dropdown {
+    animation: none;
+  }
+  .accountTrigger,
+  .chevron,
+  .dropdownLink,
+  .signOutButton,
+  .loginButton {
+    transition: none;
+  }
+}
+
+================
+File: app/components/SteamAccount.tsx
+================
+"use client";
+import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import styles from "./SteamAccount.module.css";
+type SteamProfile = {
+  steamId: string;
+  personaName: string;
+  avatar: string;
+  profileUrl: string;
+};
+type MeResponse = {
+  authenticated?: boolean;
+  profile?: SteamProfile;
+};
+function SteamIcon({ size = 17 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <circle cx="15.7" cy="7.1" r="4.2" stroke="currentColor" strokeWidth="1.7" />
+      <circle cx="15.7" cy="7.1" r="1.65" stroke="currentColor" strokeWidth="1.7" />
+      <circle cx="6.2" cy="16.8" r="3.1" stroke="currentColor" strokeWidth="1.7" />
+      <path d="m8.8 15.2 3.5-2.1 1.3-2.9M4.2 15.4l3 1.3" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+    </svg>
+  );
+}
+function ChevronIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="m7 10 5 5 5-5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+function ExternalIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="M14 5h5v5M19 5l-9 9" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M18 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+    </svg>
+  );
+}
+export default function SteamAccount() {
+  const [status, setStatus] = useState<"loading" | "guest" | "signed-in">("loading");
+  const [profile, setProfile] = useState<SteamProfile | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [logoutError, setLogoutError] = useState("");
+  const menuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    async function loadAccount() {
+      try {
+        const response = await fetch("/api/me", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          setStatus("guest");
+          return;
+        }
+        const data = (await response.json()) as MeResponse;
+        if (data.authenticated && data.profile) {
+          setProfile(data.profile);
+          setStatus("signed-in");
+        } else {
+          setStatus("guest");
+        }
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") return;
+        setStatus("guest");
+      }
+    }
+    void loadAccount();
+    return () => controller.abort();
+  }, []);
+  useEffect(() => {
+    if (!menuOpen) return;
+    function closeOnOutsideClick(event: PointerEvent) {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        setMenuOpen(false);
+      }
+    }
+    function closeOnEscape(event: KeyboardEvent) {
+      if (event.key === "Escape") setMenuOpen(false);
+    }
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [menuOpen]);
+  async function signOut() {
+    if (signingOut) return;
+    setSigningOut(true);
+    setLogoutError("");
+    try {
+      const response = await fetch("/api/auth/logout", { method: "POST" });
+      if (!response.ok) throw new Error("Could not sign out. Please try again.");
+      window.location.assign("/");
+    } catch (error) {
+      setLogoutError(error instanceof Error ? error.message : "Could not sign out.");
+      setSigningOut(false);
+    }
+  }
+  if (status === "loading") {
+    return <span className={styles.accountSkeleton} aria-label="Loading account" />;
+  }
+  if (status === "guest" || !profile) {
+    return (
+      <a className={styles.loginButton} href="/api/auth/steam">
+        <SteamIcon />
+        <span>Sign in with Steam</span>
+      </a>
+    );
+  }
+  return (
+    <div className={styles.account} ref={menuRef}>
+      <button
+        className={`${styles.accountTrigger} ${menuOpen ? styles.accountTriggerOpen : ""}`}
+        type="button"
+        onClick={() => setMenuOpen((open) => !open)}
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        aria-label={`Account menu for ${profile.personaName}`}
+      >
+        {profile.avatar ? (
+          <img className={styles.avatar} src={profile.avatar} alt="" />
+        ) : (
+          <span className={styles.avatarFallback} aria-hidden="true" />
+        )}
+        <span className={styles.accountName}>{profile.personaName}</span>
+        <span className={styles.chevron}><ChevronIcon /></span>
+      </button>
+      {menuOpen && (
+        <div className={styles.dropdown} role="menu">
+          <div className={styles.dropdownIdentity}>
+            {profile.avatar ? (
+              <img className={styles.dropdownAvatar} src={profile.avatar} alt="" />
+            ) : (
+              <span className={styles.dropdownAvatarFallback} />
+            )}
+            <div className={styles.dropdownIdentityText}>
+              <strong>{profile.personaName}</strong>
+              <span>Steam account connected</span>
+            </div>
+          </div>
+          <div className={styles.dropdownRule} />
+          <Link className={styles.dropdownLink} href="/profile" role="menuitem" onClick={() => setMenuOpen(false)}>
+            My profile
+          </Link>
+          <a
+            className={styles.dropdownLink}
+            href={profile.profileUrl}
+            target="_blank"
+            rel="noreferrer"
+            role="menuitem"
+            onClick={() => setMenuOpen(false)}
+          >
+            View Steam profile <ExternalIcon />
+          </a>
+          <div className={styles.dropdownRule} />
+          {logoutError && <p className={styles.logoutError} role="alert">{logoutError}</p>}
+          <button className={styles.signOutButton} type="button" onClick={signOut} disabled={signingOut} role="menuitem">
+            {signingOut ? "Signing out…" : "Sign out"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+================
+File: app/profile/page.tsx
+================
+"use client";
+import { useEffect, useMemo, useState } from "react";
+import SteamAccount from "../components/SteamAccount";
+import styles from "./profile.module.css";
+type SteamProfile = {
+  steamId: string;
+  personaName: string;
+  avatar: string;
+  profileUrl: string;
+  personaState?: number;
+  visibilityState?: number;
+};
+type SteamGame = {
+  appId: number;
+  name: string;
+  playtimeForever: number;
+  playtimeTwoWeeks: number;
+  icon: string;
+};
+type ProfileResponse = {
+  profile?: SteamProfile;
+  error?: string;
+};
+type GamesResponse = {
+  games?: SteamGame[];
+  gameCount?: number;
+  visible?: boolean;
+  error?: string;
+};
+const formatHours = (minutes: number) => {
+  if (minutes < 60) return `${minutes} min`;
+  return `${(minutes / 60).toFixed(1)} hrs`;
+};
+function SteamMark() {
+  return (
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <circle cx="15.7" cy="7.1" r="4.2" stroke="currentColor" strokeWidth="1.7" />
+      <circle cx="15.7" cy="7.1" r="1.65" stroke="currentColor" strokeWidth="1.7" />
+      <circle cx="6.2" cy="16.8" r="3.1" stroke="currentColor" strokeWidth="1.7" />
+      <path d="m8.8 15.2 3.5-2.1 1.3-2.9M4.2 15.4l3 1.3" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+    </svg>
+  );
+}
+function NavigationIcon({ name }: { name: "deals" | "profile" }) {
+  const common = {
+    width: 15,
+    height: 15,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.8,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true as const,
+  };
+  if (name === "deals") {
+    return (
+      <svg {...common}>
+        <path d="M20 13 13 20 4 11V4h7z" />
+        <circle cx="8" cy="8" r="1.1" />
+      </svg>
+    );
+  }
+  return (
+    <svg {...common}>
+      <circle cx="12" cy="8" r="3.5" />
+      <path d="M5 20a7 7 0 0 1 14 0" />
+    </svg>
+  );
+}
+export default function ProfilePage() {
+  const [profile, setProfile] = useState<SteamProfile | null>(null);
+  const [games, setGames] = useState<SteamGame[]>([]);
+  const [gameCount, setGameCount] = useState(0);
+  const [libraryVisible, setLibraryVisible] = useState<boolean | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [libraryLoading, setLibraryLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [libraryQuery, setLibraryQuery] = useState("");
+  const [librarySort, setLibrarySort] = useState<"playtime" | "name">("playtime");
+  useEffect(() => {
+    const controller = new AbortController();
+    async function load() {
+      try {
+        const profileResponse = await fetch("/api/me", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (profileResponse.status === 401) {
+          setError("not_signed_in");
+          return;
+        }
+        const profileData = (await profileResponse.json()) as ProfileResponse;
+        if (!profileResponse.ok || !profileData.profile) {
+          throw new Error(profileData.error || "Could not load Steam profile.");
+        }
+        setProfile(profileData.profile);
+        const gamesResponse = await fetch("/api/me/games", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        const gamesData = (await gamesResponse.json().catch(() => ({}))) as GamesResponse;
+        if (gamesResponse.ok) {
+          setGames(Array.isArray(gamesData.games) ? gamesData.games : []);
+          setGameCount(typeof gamesData.gameCount === "number" ? gamesData.gameCount : 0);
+          setLibraryVisible(Boolean(gamesData.visible));
+        } else {
+          setLibraryVisible(false);
+        }
+      } catch (cause) {
+        if (cause instanceof Error && cause.name === "AbortError") return;
+        setError(cause instanceof Error ? cause.message : "Something went wrong.");
+      } finally {
+        setLoading(false);
+        setLibraryLoading(false);
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, []);
+  const visibleGames = useMemo(() => {
+    const normalizedQuery = libraryQuery.trim().toLowerCase();
+    const filtered = games.filter((game) => game.name.toLowerCase().includes(normalizedQuery));
+    if (librarySort === "name") {
+      return [...filtered].sort((a, b) => a.name.localeCompare(b.name));
+    }
+    return [...filtered].sort((a, b) => b.playtimeForever - a.playtimeForever);
+  }, [games, libraryQuery, librarySort]);
+  const totalPlaytime = useMemo(
+    () => games.reduce((total, game) => total + game.playtimeForever, 0),
+    [games]
+  );
+  if (loading) {
+    return (
+      <main className="app-shell">
+        <header className="site-header">
+          <div className="header-inner">
+            <a href="/" className="brand" aria-label="YourSteamHelper home">
+              <img className="brand-logo" src="/ylogo.png" alt="YourSteamHelper" />
+            </a>
+            <nav className="main-nav" aria-label="Primary navigation">
+              <a className="nav-item" href="/">
+                <NavigationIcon name="deals" />
+                <span>Deals</span>
+              </a>
+              <span className="nav-item current">
+                <NavigationIcon name="profile" />
+                <span>Profile</span>
+              </span>
+            </nav>
+            <SteamAccount />
+          </div>
+        </header>
+        <div className={`content ${styles.pageContent}`}>
+          <div className={styles.loadingPanel}>
+            <span className={styles.loadingLine} />
+            <span className={styles.loadingLineShort} />
+            <span className={styles.loadingLineLarge} />
+            <span className={styles.loadingLineLarge} />
+          </div>
+        </div>
+      </main>
+    );
+  }
+  if (error === "not_signed_in") {
+    return (
+      <main className="app-shell">
+        <header className="site-header">
+          <div className="header-inner">
+            <a href="/" className="brand" aria-label="YourSteamHelper home">
+              <img className="brand-logo" src="/ylogo.png" alt="YourSteamHelper" />
+            </a>
+            <nav className="main-nav" aria-label="Primary navigation">
+              <a className="nav-item" href="/">
+                <NavigationIcon name="deals" />
+                <span>Deals</span>
+              </a>
+              <span className="nav-item current">
+                <NavigationIcon name="profile" />
+                <span>Profile</span>
+              </span>
+            </nav>
+            <SteamAccount />
+          </div>
+        </header>
+        <div className={`content ${styles.pageContent}`}>
+          <section className={styles.messagePanel}>
+            <div className={styles.messageIcon}><SteamMark /></div>
+            <h1>Sign in required</h1>
+            <p>Connect your Steam account to view your profile and game library.</p>
+            <a className={styles.primaryAction} href="/api/auth/steam">Sign in with Steam</a>
+            <a className={styles.backLink} href="/">Back to deals</a>
+          </section>
+        </div>
+        <div className="content"><footer className="site-footer"><span>YourSteamHelper</span><span>Not affiliated with Valve Corporation.</span></footer></div>
+      </main>
+    );
+  }
+  if (!profile) {
+    return (
+      <main className="app-shell">
+        <header className="site-header">
+          <div className="header-inner">
+            <a href="/" className="brand" aria-label="YourSteamHelper home">
+              <img className="brand-logo" src="/ylogo.png" alt="YourSteamHelper" />
+            </a>
+            <nav className="main-nav" aria-label="Primary navigation">
+              <a className="nav-item" href="/">
+                <NavigationIcon name="deals" />
+                <span>Deals</span>
+              </a>
+              <span className="nav-item current">
+                <NavigationIcon name="profile" />
+                <span>Profile</span>
+              </span>
+            </nav>
+            <SteamAccount />
+          </div>
+        </header>
+        <div className={`content ${styles.pageContent}`}>
+          <section className={styles.messagePanel}>
+            <h1>Could not load your profile</h1>
+            <p>{error || "Steam did not return profile information."}</p>
+            <a className={styles.backLink} href="/">Back to deals</a>
+          </section>
+        </div>
+      </main>
+    );
+  }
+  return (
+    <main className="app-shell">
+      <header className="site-header">
+        <div className="header-inner">
+          <a href="/" className="brand" aria-label="YourSteamHelper home">
+            <img className="brand-logo" src="/ylogo.png" alt="YourSteamHelper" />
+          </a>
+          <nav className="main-nav" aria-label="Primary navigation">
+            <a className="nav-item" href="/">
+              <NavigationIcon name="deals" />
+              <span>Deals</span>
+            </a>
+            <span className="nav-item current" aria-current="page">
+              <NavigationIcon name="profile" />
+              <span>Profile</span>
+            </span>
+          </nav>
+          <SteamAccount />
+        </div>
+      </header>
+      <div className={`content ${styles.pageContent}`}>
+        <section className={`page-heading ${styles.heading}`}>
+          <div>
+            <span className={styles.eyebrow}>YOUR ACCOUNT</span>
+            <h1>Profile</h1>
+          </div>
+          <a className={styles.steamProfileLink} href={profile.profileUrl} target="_blank" rel="noreferrer">
+            <span>View Steam profile</span>
+            <SteamMark />
+          </a>
+        </section>
+        <section className={styles.overview} aria-label="Steam account overview">
+          <div className={styles.identity}>
+            {profile.avatar ? (
+              <img className={styles.profileAvatar} src={profile.avatar} alt={`${profile.personaName} avatar`} />
+            ) : (
+              <span className={styles.profileAvatarFallback} />
+            )}
+            <div className={styles.identityDetails}>
+              <h2>{profile.personaName}</h2>
+              <span className={styles.steamId}>Steam ID: {profile.steamId}</span>
+              <span className={`${styles.status} ${profile.personaState === 1 ? styles.online : ""}`}>
+                <i />
+                {profile.personaState === 1 ? "Online" : "Offline"}
+              </span>
+            </div>
+          </div>
+          <div className={styles.stats}>
+            <div className={styles.stat}>
+              <strong>{libraryVisible ? gameCount.toLocaleString("en-US") : "—"}</strong>
+              <span>Games owned</span>
+            </div>
+            <div className={styles.stat}>
+              <strong>{libraryVisible && !libraryLoading ? formatHours(totalPlaytime) : "—"}</strong>
+              <span>Total playtime</span>
+            </div>
+          </div>
+        </section>
+        <section className={styles.librarySection} aria-labelledby="library-title">
+          <div className={styles.libraryHeading}>
+            <div>
+              <span className={styles.eyebrow}>STEAM ACCOUNT</span>
+              <h2 id="library-title">Game library</h2>
+            </div>
+            {libraryVisible && <span className={styles.libraryCount}>{gameCount.toLocaleString("en-US")} games</span>}
+          </div>
+          {libraryLoading ? (
+            <div className={styles.libraryState}>Loading game library…</div>
+          ) : libraryVisible === false ? (
+            <div className={styles.libraryState}>
+              <h3>Game details are private</h3>
+              <p>
+                Your Steam account is connected, but Steam is not sharing your game library with this site.
+                Set <strong>Game details</strong> to Public in your Steam privacy settings, then reload this page.
+              </p>
+              <a href="https://steamcommunity.com/my/edit/settings" target="_blank" rel="noreferrer">
+                Open Steam privacy settings
+              </a>
+            </div>
+          ) : games.length === 0 ? (
+            <div className={styles.libraryState}>Steam did not return any games for this account.</div>
+          ) : (
+            <>
+              <div className={styles.libraryToolbar}>
+                <label className={styles.librarySearch}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <circle cx="10.8" cy="10.8" r="6.5" stroke="currentColor" strokeWidth="1.7" />
+                    <path d="m16 16 4.2 4.2" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+                  </svg>
+                  <input
+                    value={libraryQuery}
+                    onChange={(event) => setLibraryQuery(event.target.value)}
+                    placeholder="Search your games..."
+                    aria-label="Search your game library"
+                  />
+                </label>
+                <label className={styles.librarySort}>
+                  <span>Sort by</span>
+                  <select value={librarySort} onChange={(event) => setLibrarySort(event.target.value as "playtime" | "name")}>
+                    <option value="playtime">Most played</option>
+                    <option value="name">Name A–Z</option>
+                  </select>
+                </label>
+                <span className={styles.visibleCount}>{visibleGames.length} shown</span>
+              </div>
+              {visibleGames.length > 0 ? (
+                <div className={styles.gameList}>
+                  {visibleGames.map((game) => (
+                    <a
+                      className={styles.gameRow}
+                      href={`https://store.steampowered.com/app/${game.appId}/`}
+                      key={game.appId}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      <span className={styles.gameIcon}>
+                        {game.icon ? <img src={game.icon} alt="" loading="lazy" /> : <i />}
+                      </span>
+                      <span className={styles.gameName}>{game.name}</span>
+                      <span className={styles.gamePlaytime}>{formatHours(game.playtimeForever)}</span>
+                      <span className={styles.gameArrow} aria-hidden="true">↗</span>
+                    </a>
+                  ))}
+                </div>
+              ) : (
+                <div className={styles.libraryState}>No games match “{libraryQuery}”.</div>
+              )}
+            </>
+          )}
+        </section>
+        <footer className="site-footer">
+          <span>YourSteamHelper</span>
+          <span>Not affiliated with Valve Corporation.</span>
+        </footer>
+      </div>
+    </main>
+  );
+}
+
+================
+File: app/profile/profile.css
+================
+.steam-profile-page {
+  min-height: 100vh;
+  background: var(--bg-page, #0c0d10);
+  color: var(--text-main, #f3f4f6);
+}
+.profile-topbar {
+  width: min(1160px, calc(100% - 40px));
+  min-height: 64px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 30px;
+  border-bottom: 1px solid var(--border, rgba(255,255,255,.08));
+}
+.profile-brand img { display: block; width: auto; height: 26px; max-width: 160px; }
+.profile-topbar nav { display: flex; align-items: center; gap: 20px; color: var(--text-muted, #9ca3af); font-size: 13px; }
+.profile-topbar nav a:hover, .profile-back-link:hover { color: var(--text-main, #f3f4f6); }
+.profile-nav-current { color: var(--blue-light, #bae6fd); }
+.profile-signout {
+  margin-left: auto; height: 34px; padding: 0 12px; border: 1px solid var(--border, rgba(255,255,255,.08));
+  border-radius: 8px; background: transparent; color: var(--text-muted, #9ca3af); cursor: pointer;
+}
+.profile-signout:hover { border-color: var(--border-strong, rgba(255,255,255,.16)); color: var(--text-main, #f3f4f6); }
+.profile-content { width: min(1000px, calc(100% - 40px)); margin: 0 auto; padding: 34px 0 60px; }
+.profile-page-heading, .profile-section-heading { display: flex; align-items: end; justify-content: space-between; gap: 18px; }
+.profile-page-heading { margin-bottom: 22px; }
+.profile-page-heading h1 { margin: 4px 0 0; font-size: clamp(26px, 4vw, 34px); letter-spacing: -.03em; }
+.profile-eyebrow { color: var(--text-dim, #6b7280); font-size: 10px; font-weight: 700; letter-spacing: .12em; }
+.profile-steam-link { color: var(--blue-light, #bae6fd); font-size: 12px; }
+.profile-overview {
+  display: flex; align-items: center; gap: 20px; padding: 22px;
+  border: 1px solid var(--border, rgba(255,255,255,.08)); border-radius: 12px; background: var(--bg-card, #14161b);
+}
+.profile-avatar { width: 84px; height: 84px; border-radius: 9px; object-fit: cover; background: var(--bg-pill, #1e2129); }
+.profile-avatar-empty { flex: 0 0 84px; }
+.profile-identity { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 5px; }
+.profile-identity h2 { margin: 0; font-size: 22px; font-weight: 650; }
+.profile-steamid { color: var(--text-dim, #6b7280); font-family: var(--font-mono-stack, monospace); font-size: 11px; overflow-wrap: anywhere; }
+.profile-status { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted, #9ca3af); font-size: 11px; }
+.profile-status i { width: 6px; height: 6px; border-radius: 50%; background: #6b7280; }
+.profile-status.is-online i { background: var(--emerald, #34d399); }
+.profile-stat { margin-left: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 3px; }
+.profile-stat strong { font-family: var(--font-mono-stack, monospace); font-size: 25px; font-weight: 650; }
+.profile-stat span, .profile-library-count { color: var(--text-dim, #6b7280); font-size: 11px; }
+.profile-library { margin-top: 34px; }
+.profile-section-heading { margin-bottom: 14px; align-items: center; }
+.profile-section-heading h2 { margin: 4px 0 0; font-size: 20px; }
+.profile-game-list { display: flex; flex-direction: column; gap: 6px; }
+.profile-game-row {
+  min-height: 58px; display: grid; grid-template-columns: 40px minmax(0, 1fr) 85px; align-items: center; gap: 13px;
+  padding: 8px 12px; border: 1px solid var(--border, rgba(255,255,255,.08)); border-radius: 9px;
+  background: var(--bg-card, #14161b); transition: border-color .14s ease, background .14s ease;
+}
+.profile-game-row:hover { border-color: var(--border-strong, rgba(255,255,255,.16)); background: var(--bg-card-hover, #1a1d24); }
+.profile-game-icon { width: 40px; height: 40px; border-radius: 6px; overflow: hidden; background: var(--bg-pill, #1e2129); }
+.profile-game-icon img { width: 100%; height: 100%; display: block; object-fit: cover; }
+.profile-game-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 550; }
+.profile-game-hours { text-align: right; color: var(--text-muted, #9ca3af); font-family: var(--font-mono-stack, monospace); font-size: 11px; }
+.profile-library-state, .profile-message, .profile-loading {
+  padding: 28px; border: 1px solid var(--border, rgba(255,255,255,.08)); border-radius: 12px;
+  background: var(--bg-card, #14161b); color: var(--text-muted, #9ca3af);
+}
+.profile-library-state h3, .profile-message h1 { margin: 0 0 8px; color: var(--text-main, #f3f4f6); font-size: 17px; }
+.profile-library-state p, .profile-message p { max-width: 620px; margin: 0; font-size: 13px; line-height: 1.7; }
+.profile-library-state a { display: inline-block; margin-top: 14px; color: var(--blue-light, #bae6fd); font-size: 12px; }
+.profile-message { width: min(520px, calc(100% - 32px)); margin: 15vh auto 0; }
+.profile-primary-action { display: inline-flex; margin-top: 20px; padding: 10px 14px; border-radius: 8px; background: var(--blue-soft, rgba(56,189,248,.14)); color: var(--blue-light, #bae6fd); font-size: 13px; }
+.profile-back-link { display: inline-block; margin: 20px 0 0 14px; color: var(--text-muted, #9ca3af); font-size: 12px; }
+.profile-loading { width: min(600px, calc(100% - 32px)); margin: 15vh auto 0; }
+@media (max-width: 640px) {
+  .profile-topbar, .profile-content { width: calc(100% - 24px); }
+  .profile-topbar { gap: 14px; }
+  .profile-topbar nav { gap: 12px; }
+  .profile-overview { padding: 15px; gap: 12px; flex-wrap: wrap; }
+  .profile-avatar { width: 64px; height: 64px; }
+  .profile-avatar-empty { flex-basis: 64px; }
+  .profile-identity h2 { font-size: 17px; }
+  .profile-stat { width: 100%; margin-left: 76px; align-items: flex-start; }
+  .profile-page-heading { align-items: flex-start; flex-direction: column; }
+}
+
+================
+File: app/profile/profile.module.css
+================
+.pageContent {
+  padding-bottom: 4px;
+}
+.heading {
+  align-items: flex-end;
+}
+.eyebrow {
+  display: block;
+  margin-bottom: 5px;
+  color: var(--text-dim);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  line-height: 1.3;
+}
+.steamProfileLink {
+  min-height: 34px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+.steamProfileLink:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-card-hover);
+  color: var(--text-main);
+}
+.overview {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  min-height: 132px;
+  padding: 20px 22px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-card);
+}
+.identity {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 17px;
+}
+.profileAvatar,
+.profileAvatarFallback {
+  width: 76px;
+  height: 76px;
+  flex: 0 0 76px;
+  display: block;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--bg-pill);
+  object-fit: cover;
+}
+.identityDetails {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.identityDetails h2 {
+  max-width: 100%;
+  margin: 0;
+  overflow: hidden;
+  color: var(--text-main);
+  font-size: 21px;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.steamId {
+  color: var(--text-dim);
+  font-family: var(--font-mono-stack);
+  font-size: 11px;
+}
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  color: var(--text-dim);
+  font-size: 11px;
+}
+.status i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #737b87;
+}
+.status.online {
+  color: var(--emerald);
+}
+.status.online i {
+  background: var(--emerald);
+  box-shadow: 0 0 0 3px var(--emerald-soft);
+}
+.stats {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  flex-shrink: 0;
+  border-left: 1px solid var(--border);
+}
+.stat {
+  min-width: 126px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px 22px;
+}
+.stat + .stat {
+  border-left: 1px solid var(--border);
+}
+.stat strong {
+  color: var(--text-main);
+  font-family: var(--font-mono-stack);
+  font-size: 21px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.stat span {
+  color: var(--text-dim);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.librarySection {
+  margin-top: 30px;
+}
+.libraryHeading {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+.libraryHeading h2 {
+  margin: 0;
+  color: var(--text-main);
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+.libraryCount {
+  padding: 4px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-family: var(--font-mono-stack);
+  font-size: 11px;
+}
+.libraryToolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px 10px 0 0;
+  background: var(--bg-card);
+}
+.librarySearch {
+  min-width: 160px;
+  max-width: 360px;
+  height: 36px;
+  flex: 1 1 260px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-input);
+  color: var(--text-dim);
+  transition: border-color 0.15s ease;
+}
+.librarySearch:focus-within {
+  border-color: var(--blue-border);
+  color: var(--blue);
+}
+.librarySearch input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-main);
+  font: inherit;
+  font-size: 12px;
+}
+.librarySearch input::placeholder {
+  color: var(--text-dim);
+}
+.librarySort {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-dim);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.librarySort select {
+  height: 36px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-input);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.visibleCount {
+  margin-left: auto;
+  color: var(--text-dim);
+  font-family: var(--font-mono-stack);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.gameList {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-top: 0;
+  border-radius: 0 0 10px 10px;
+  background: var(--bg-card);
+}
+.gameRow {
+  min-height: 62px;
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) 90px 20px;
+  align-items: center;
+  gap: 13px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border);
+  transition: background-color 0.14s ease;
+}
+.gameRow:first-child {
+  border-top: 0;
+}
+.gameRow:hover {
+  background: var(--bg-card-hover);
+}
+.gameIcon {
+  width: 42px;
+  height: 42px;
+  display: block;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 6px;
+  background: var(--bg-pill);
+}
+.gameIcon img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+.gameIcon i {
+  width: 100%;
+  height: 100%;
+  display: block;
+  background: linear-gradient(135deg, var(--bg-pill), var(--bg-card-hover));
+}
+.gameName {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-main);
+  font-size: 13px;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gamePlaytime {
+  color: var(--text-muted);
+  font-family: var(--font-mono-stack);
+  font-size: 11px;
+  text-align: right;
+  white-space: nowrap;
+}
+.gameArrow {
+  color: var(--text-dim);
+  font-size: 14px;
+  text-align: right;
+  transition: color 0.14s ease, transform 0.14s ease;
+}
+.gameRow:hover .gameArrow {
+  color: var(--blue);
+  transform: translate(1px, -1px);
+}
+.libraryState,
+.messagePanel {
+  padding: 28px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-card);
+}
+.libraryState {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+.libraryState h3 {
+  margin: 0 0 7px;
+  color: var(--text-main);
+  font-size: 15px;
+  font-weight: 600;
+}
+.libraryState p {
+  max-width: 650px;
+  margin: 0 0 12px;
+  line-height: 1.65;
+}
+.libraryState a,
+.backLink {
+  color: var(--blue-light);
+  font-size: 12px;
+}
+.libraryState a:hover,
+.backLink:hover {
+  color: var(--blue);
+}
+.messagePanel {
+  max-width: 560px;
+  margin: 42px auto 0;
+  text-align: center;
+}
+.messagePanel h1 {
+  margin: 10px 0 6px;
+  color: var(--text-main);
+  font-size: 23px;
+  font-weight: 650;
+}
+.messagePanel p {
+  margin: 0 auto 18px;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.messageIcon {
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+  margin: 0 auto;
+  border: 1px solid var(--blue-border);
+  border-radius: 9px;
+  background: var(--blue-soft);
+  color: var(--blue);
+}
+.primaryAction {
+  min-height: 38px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 14px;
+  border: 1px solid var(--blue-border);
+  border-radius: 7px;
+  background: var(--blue-soft);
+  color: var(--blue-light);
+  font-size: 12px;
+  font-weight: 600;
+  transition: background-color 0.14s ease;
+}
+.primaryAction:hover {
+  background: rgba(56, 189, 248, 0.22);
+}
+.backLink {
+  display: block;
+  margin-top: 15px;
+}
+.loadingPanel {
+  max-width: 100%;
+  margin-top: 25px;
+  padding: 22px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-card);
+}
+.loadingLine,
+.loadingLineShort,
+.loadingLineLarge {
+  height: 13px;
+  display: block;
+  margin-bottom: 13px;
+  border-radius: 4px;
+  background: var(--bg-card-hover);
+  animation: loading-pulse 1.3s ease-in-out infinite alternate;
+}
+.loadingLine { width: 170px; height: 20px; }
+.loadingLineShort { width: 110px; }
+.loadingLineLarge { width: 100%; height: 54px; margin-top: 18px; }
+@keyframes loading-pulse {
+  from { opacity: 0.55; }
+  to { opacity: 1; }
+}
+@media (max-width: 760px) {
+  .overview {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .stats {
+    width: 100%;
+    border-top: 1px solid var(--border);
+    border-left: 0;
+    padding-top: 13px;
+  }
+  .stat {
+    min-width: 0;
+    flex: 1;
+    padding: 3px 14px 3px 0;
+  }
+  .stat + .stat {
+    padding-left: 14px;
+  }
+}
+@media (max-width: 640px) {
+  .heading {
+    align-items: flex-start;
+  }
+  .steamProfileLink {
+    min-height: 32px;
+  }
+  .profileAvatar,
+  .profileAvatarFallback {
+    width: 62px;
+    height: 62px;
+    flex-basis: 62px;
+  }
+  .identity {
+    gap: 12px;
+  }
+  .identityDetails h2 {
+    font-size: 18px;
+  }
+  .libraryToolbar {
+    flex-wrap: wrap;
+  }
+  .librarySearch {
+    max-width: none;
+    flex-basis: 100%;
+  }
+  .visibleCount {
+    margin-left: auto;
+  }
+  .gameRow {
+    grid-template-columns: 38px minmax(0, 1fr) auto;
+    gap: 10px;
+    padding: 8px 10px;
+  }
+  .gameIcon {
+    width: 38px;
+    height: 38px;
+  }
+  .gamePlaytime {
+    font-size: 10px;
+  }
+  .gameArrow {
+    display: none;
+  }
+  .libraryState,
+  .messagePanel {
+    padding: 22px 16px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .loadingLine,
+  .loadingLineShort,
+  .loadingLineLarge {
+    animation: none;
+  }
+  .steamProfileLink,
+  .gameRow,
+  .gameArrow,
+  .primaryAction {
+    transition: none;
+  }
+}
+
+================
+File: lib/steam-session.ts
+================
+import { createHmac, timingSafeEqual } from "node:crypto";
+export const STEAM_SESSION_COOKIE = "ysh_steam_session";
+export const STEAM_STATE_COOKIE = "ysh_steam_oauth_state";
+const STEAM_OPENID_ENDPOINT = "https://steamcommunity.com/openid/login";
+export function getAppUrl(): string {
+  const configured = process.env.APP_URL?.trim() || "http://localhost:3000";
+  const url = new URL(configured);
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error("APP_URL must use http or https.");
+  }
+  return url.origin;
+}
+export function getSteamApiKey(): string {
+  const key = process.env.STEAM_API_KEY?.trim();
+  if (!key) throw new Error("STEAM_API_KEY is missing from .env.local.");
+  return key;
+}
+function getSessionSecret(): Buffer {
+  const value = process.env.SESSION_SECRET;
+  if (!value || value.length < 32) {
+    throw new Error("SESSION_SECRET must contain at least 32 characters.");
+  }
+  return Buffer.from(value, "utf8");
+}
+export function createSteamSessionToken(steamId: string): string {
+  const now = Math.floor(Date.now() / 1000);
+  const payload = Buffer.from(
+    JSON.stringify({ steamId, iat: now, exp: now + 60 * 60 * 24 * 30 }),
+    "utf8"
+  ).toString("base64url");
+  const signature = createHmac("sha256", getSessionSecret())
+    .update(payload)
+    .digest("base64url");
+  return `${payload}.${signature}`;
+}
+export function readSteamSessionToken(token?: string): { steamId: string } | null {
+  if (!token) return null;
+  try {
+    const [payload, signature, extra] = token.split(".");
+    if (!payload || !signature || extra) return null;
+    const expected = createHmac("sha256", getSessionSecret())
+      .update(payload)
+      .digest();
+    const received = Buffer.from(signature, "base64url");
+    if (received.length !== expected.length || !timingSafeEqual(received, expected)) {
+      return null;
+    }
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as {
+      steamId?: unknown;
+      exp?: unknown;
+    };
+    if (typeof parsed.steamId !== "string" || !/^\d{17}$/.test(parsed.steamId)) {
+      return null;
+    }
+    if (typeof parsed.exp !== "number" || parsed.exp <= Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    return { steamId: parsed.steamId };
+  } catch {
+    return null;
+  }
+}
+export function steamOpenIdEndpoint(): string {
+  return STEAM_OPENID_ENDPOINT;
+}
+
+================
+File: STEAM_AUTH_SETUP.md
+================
+# YourSteamHelper — Steam sign-in patch
+
+This patch adds Steam OpenID sign-in, a signed server-side session cookie, a profile endpoint, a library endpoint, and `/profile`.
+
+## 1. Add environment variables
+
+Create or edit `.env.local` in the project root:
+
+```env
+APP_URL=http://localhost:3000
+STEAM_API_KEY=PASTE_YOUR_STEAM_WEB_API_KEY_HERE
+SESSION_SECRET=PASTE_A_RANDOM_SECRET_OF_AT_LEAST_32_CHARACTERS_HERE
+```
+
+Generate a secret in PowerShell from the project folder:
+
+```powershell
+node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
+```
+
+Paste its output as `SESSION_SECRET`. Do not commit `.env.local` and never put the Steam API key in a `NEXT_PUBLIC_` variable or client-side code.
+
+## 2. Copy the patch files
+
+Copy the folders `app` and `lib` from this patch into the root of your Next.js project. Merge folders; do not delete your existing files.
+
+## 3. Connect the header button
+
+In `app/page.tsx`, add this import near the other imports:
+
+```tsx
+import SteamAccount from "./components/SteamAccount";
+```
+
+Find the current disabled button:
+
+```tsx
+<button className="steam-login" type="button" disabled title="Coming soon">
+  <Icon name="steam" size={17} />
+  <span>Sign in with Steam</span>
+</button>
+```
+
+Replace it with:
+
+```tsx
+<SteamAccount />
+```
+
+## 4. Adjust the existing CSS
+
+In `app/globals.css`, in the `.steam-login` rule, change:
+
+```css
+cursor: not-allowed;
+opacity: 0.72;
+```
+
+to:
+
+```css
+cursor: pointer;
+opacity: 1;
+```
+
+Add these styles at the end of `app/globals.css`:
+
+```css
+.steam-user-menu { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+.steam-user-link { display: inline-flex; align-items: center; gap: 9px; min-width: 0; color: var(--text-main); font-size: 13px; font-weight: 550; }
+.steam-user-link img, .steam-avatar-fallback { width: 27px; height: 27px; border-radius: 6px; object-fit: cover; background: var(--bg-pill); }
+.steam-user-link span { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.steam-logout { height: 32px; padding: 0 10px; border: 1px solid var(--border); border-radius: 7px; background: transparent; color: var(--text-muted); font-size: 12px; cursor: pointer; }
+.steam-logout:hover { border-color: var(--border-strong); color: var(--text-main); }
+.steam-logout:disabled { opacity: .55; cursor: wait; }
+.steam-login-loading { cursor: default; }
+@media (max-width: 640px) {
+  .steam-user-menu { gap: 6px; }
+  .steam-user-link span { max-width: 90px; }
+  .steam-logout { padding: 0 7px; font-size: 11px; }
+}
+```
+
+## 5. Restart the development server
+
+Stop it with `Ctrl+C`, then run:
+
+```powershell
+npm run dev
+```
+
+Open `http://localhost:3000` and click **Sign in with Steam**. After authorizing on Steam, you should return to `/profile`.
+
+## Notes
+
+- Steam sign-in uses OpenID 2.0. The site never receives the user's Steam password.
+- The Steam API key is used only by server routes to request the player's public profile and visible game library.
+- The game library is only returned when Steam privacy settings allow the site's request. The user must set **Game details** to Public in Steam privacy settings to share it.
+- The session is stored in an HttpOnly, SameSite=Lax cookie signed with `SESSION_SECRET`. It expires after 30 days.
+- Local development uses `http://localhost:3000`. For deployment, set `APP_URL` to the exact HTTPS domain and register that domain for your Steam Web API key.
+
+================
+File: app/globals.css
+================
+@import "tailwindcss";
+:root {
+  --bg-page: #0c0d10;
+  --bg-glow-blue: rgba(56, 189, 248, 0.08);
+  --bg-glow-mint: rgba(16, 185, 129, 0.06);
+  --bg-header: rgba(14, 15, 19, 0.88);
+  --bg-card: #14161b;
+  --bg-card-hover: #1a1d24;
+  --bg-input: #0f1115;
+  --bg-pill: #1e2129;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-main: #f3f4f6;
+  --text-muted: #9ca3af;
+  --text-dim: #6b7280;
+  --blue: #38bdf8;
+  --blue-deep: #0284c7;
+  --blue-light: #bae6fd;
+  --blue-soft: rgba(56, 189, 248, 0.14);
+  --blue-border: rgba(56, 189, 248, 0.34);
+  --emerald: #34d399;
+  --emerald-soft: rgba(16, 185, 129, 0.14);
+  --emerald-border: rgba(16, 185, 129, 0.34);
+  --font-sans-stack: var(--font-sans), system-ui, -apple-system, sans-serif;
+  --font-mono-stack: var(--font-mono), ui-monospace, SFMono-Regular, monospace;
+}
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+html {
+  scroll-behavior: smooth;
+}
+body {
+  margin: 0;
+  min-height: 100vh;
+  background-color: var(--bg-page);
+  background-image:
+    radial-gradient(640px 300px at 18% -80px, var(--bg-glow-blue), transparent 70%),
+    radial-gradient(640px 300px at 84% -80px, var(--bg-glow-mint), transparent 70%);
+  color: var(--text-main);
+  font-family: var(--font-sans-stack);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+button,
+input,
+select {
+  font-family: inherit;
+}
+button,
+a {
+  -webkit-tap-highlight-color: transparent;
+}
+a {
+  color: inherit;
+  text-decoration: none;
+}
+button {
+  color: inherit;
+}
+:is(button, a, input, select):focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+.app-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+.site-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  backdrop-filter: blur(12px);
+  background: var(--bg-header);
+  border-bottom: 1px solid var(--border);
+}
+.header-inner {
+  width: min(1160px, calc(100% - 40px));
+  min-height: 62px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 28px;
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 36px;
+}
+.brand-logo {
+  display: block;
+  height: 26px;
+  width: auto;
+  max-width: 160px;
+  object-fit: contain;
+}
+.main-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.nav-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 13px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.nav-item:hover {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-main);
+}
+.nav-item.current {
+  background: var(--blue-soft);
+  border-color: var(--blue-border);
+  color: var(--blue-light);
+}
+.nav-item.current svg {
+  color: var(--blue);
+}
+.nav-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.18);
+  color: var(--blue-light);
+  font-family: var(--font-mono-stack);
+  font-size: 11px;
+  font-weight: 600;
+}
+.steam-login {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  opacity: 1;
+  text-decoration: none
+}
+.content {
+  flex: 1 0 auto;
+  width: min(1160px, calc(100% - 40px));
+  margin: 0 auto;
+}
+.page-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 20px;
+  padding: 26px 0 18px;
+}
+.page-heading h1 {
+  margin: 0;
+  font-size: clamp(24px, 3vw, 32px);
+  line-height: 1.15;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--text-main);
+}
+.region-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-family: var(--font-mono-stack);
+  font-size: 12px;
+  font-weight: 600;
+}
+.region-dot {
+  color: var(--text-dim);
+}
+.region-badge code {
+  font-family: inherit;
+  color: var(--emerald);
+}
+.catalog-layout {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 26px;
+  align-items: start;
+}
+.filters {
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+}
+.filter-title {
+  margin-bottom: 8px;
+  padding: 0 6px;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.genre-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.genre-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.genre-option:hover {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-main);
+}
+.genre-option.selected {
+  background: var(--blue-soft);
+  border-color: var(--blue-border);
+  color: var(--blue-light);
+}
+.genre-count {
+  font-family: var(--font-mono-stack);
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.genre-option.selected .genre-count {
+  color: var(--blue);
+}
+.filter-rule {
+  height: 1px;
+  margin: 12px 0;
+  background: var(--border);
+}
+.saved-filter {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 38px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.saved-filter:hover {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-main);
+}
+.saved-filter.selected {
+  background: var(--blue-soft);
+  border-color: var(--blue-border);
+  color: var(--blue-light);
+}
+.saved-number {
+  margin-left: auto;
+  font-family: var(--font-mono-stack);
+  font-size: 12px;
+  color: var(--blue);
+}
+.reset-filters {
+  width: 100%;
+  margin-top: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.reset-filters:hover {
+  border-color: var(--border-strong);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-main);
+}
+.results {
+  min-width: 0;
+}
+.results-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+.search-box {
+  flex: 1 1 320px;
+  max-width: 420px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-dim);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.search-box:focus-within {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.14);
+  color: var(--blue);
+}
+.search-box input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-main);
+  font-size: 13px;
+}
+.search-box input::placeholder {
+  color: var(--text-dim);
+}
+.clear-search {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.clear-search:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-main);
+}
+.sort-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--text-muted);
+  font-size: 13px;
+  flex-shrink: 0;
+}
+.select-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.select-wrap select {
+  height: 40px;
+  appearance: none;
+  padding: 0 34px 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-main);
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+.select-wrap select:hover {
+  border-color: var(--border-strong);
+}
+.select-wrap svg {
+  position: absolute;
+  right: 10px;
+  pointer-events: none;
+  color: var(--text-muted);
+}
+.results-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 2px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+.results-caption strong {
+  color: var(--text-main);
+  font-family: var(--font-mono-stack);
+}
+.currency-note {
+  font-family: var(--font-mono-stack);
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.game-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.game-row {
+  display: grid;
+  grid-template-columns: 136px minmax(150px, 1fr) auto auto auto;
+  align-items: center;
+  gap: 18px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  animation: row-enter 0.24s ease both;
+  animation-delay: calc(var(--row-index, 0) * 30ms);
+  transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.16s ease;
+}
+.game-row:hover {
+  background: var(--bg-card-hover);
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+.game-row.is-saved {
+  border-color: var(--blue-border);
+}
+.game-cover {
+  display: block;
+  width: 136px;
+  aspect-ratio: 460 / 215;
+  overflow: hidden;
+  border-radius: 7px;
+  background: var(--bg-pill);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+.game-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.25s ease, opacity 0.2s ease;
+}
+.game-row:hover .game-cover img {
+  transform: scale(1.04);
+}
+.game-information {
+  min-width: 0;
+}
+.game-name {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-main);
+  transition: color 0.15s ease;
+}
+.game-name:hover {
+  color: var(--blue-light);
+}
+.game-details {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.genre-pill {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--bg-pill);
+  color: var(--text-muted);
+  font-weight: 500;
+}
+.app-id {
+  font-family: var(--font-mono-stack);
+}
+.discount-value {
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--emerald-border);
+  background: var(--emerald-soft);
+  color: var(--emerald);
+  font-family: var(--font-mono-stack);
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.price-information {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 88px;
+}
+.current-price {
+  font-family: var(--font-mono-stack);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-main);
+  white-space: nowrap;
+}
+.old-price {
+  font-family: var(--font-mono-stack);
+  font-size: 12px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.save-game {
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.save-game:hover {
+  border-color: var(--blue);
+  color: var(--blue-light);
+  background: var(--blue-soft);
+}
+.save-game.saved {
+  border-color: var(--blue-border);
+  background: var(--blue-soft);
+  color: var(--blue);
+}
+.save-game.saved svg {
+  fill: currentColor;
+}
+.open-steam {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.open-steam:hover {
+  border-color: var(--emerald-border);
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+.empty-state {
+  min-height: 220px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 32px 20px;
+  border-radius: 12px;
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-card);
+  text-align: center;
+}
+.empty-icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 11px;
+  background: var(--blue-soft);
+  color: var(--blue);
+}
+.empty-state strong {
+  font-size: 15px;
+  color: var(--text-main);
+}
+.empty-state button {
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 8px;
+  border: 1px solid var(--blue-border);
+  background: var(--blue-soft);
+  color: var(--blue-light);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.empty-state button:hover {
+  background: rgba(56, 189, 248, 0.22);
+}
+.site-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 40px;
+  padding: 20px 0 28px;
+  border-top: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 12px;
+}
+@keyframes row-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@media (max-width: 960px) {
+  .catalog-layout {
+    grid-template-columns: 1fr;
+    gap: 20px;
+  }
+  .filters {
+    padding: 14px;
+  }
+  .genre-list {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .genre-option {
+    width: auto;
+    gap: 8px;
+  }
+  .saved-filter {
+    width: auto;
+    display: inline-flex;
+  }
+  .reset-filters {
+    width: auto;
+    margin-top: 10px;
+  }
+  .game-row {
+    grid-template-columns: 120px minmax(140px, 1fr) auto auto;
+    gap: 14px;
+  }
+  .row-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+}
+@media (max-width: 640px) {
+  .header-inner,
+  .content {
+    width: calc(100% - 24px);
+  }
+  .header-inner {
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 10px 0;
+  }
+  .main-nav {
+    order: 3;
+    width: 100%;
+  }
+  .nav-item {
+    flex: 1;
+    justify-content: center;
+  }
+  .steam-login span {
+    display: none;
+  }
+  .steam-login {
+    padding: 0 10px;
+  }
+  .page-heading {
+    flex-direction: column;
+    align-items: flex-start;
+    padding-top: 20px;
+  }
+  .region-badge {
+    align-items: flex-start;
+  }
+  .results-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .search-box {
+    max-width: none;
+  }
+  .sort-control {
+    justify-content: space-between;
+  }
+  .game-row {
+    grid-template-columns: 96px minmax(0, 1fr) auto;
+    grid-template-areas:
+      "cover info discount"
+      "cover price discount"
+      "actions actions actions";
+    gap: 8px 12px;
+    padding: 12px;
+  }
+  .game-cover {
+    grid-area: cover;
+    width: 96px;
+  }
+  .game-information {
+    grid-area: info;
+  }
+  .game-name {
+    font-size: 14px;
+  }
+  .discount-value {
+    grid-area: discount;
+    align-self: center;
+  }
+  .price-information {
+    grid-area: price;
+    flex-direction: row;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+  }
+  .row-actions {
+    grid-area: actions;
+    padding-top: 8px;
+  }
+  .open-steam {
+    flex: 1;
+    justify-content: center;
+  }
+  .site-footer {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+================
+File: app/layout.tsx
+================
+import type { Metadata } from "next";
+import { Inter, JetBrains_Mono } from "next/font/google";
+import "./globals.css";
+const inter = Inter({
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700"],
+  variable: "--font-sans",
+});
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ["latin"],
+  weight: ["500", "600", "700"],
+  variable: "--font-mono",
+});
+export const metadata: Metadata = {
+  title: "YourSteamHelper — Steam Deals",
+  description: "Steam discounts, saved games, and price tracking.",
+};
+export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+  return (
+    <html lang="en" className={`${inter.variable} ${jetbrainsMono.variable}`}>
+      <body>{children}</body>
+    </html>
+  );
+}
+
+================
+File: app/page.tsx
+================
+"use client";
+import type { CSSProperties } from "react";
+import { useEffect, useMemo, useState } from "react";
+import SteamAccount from "./components/SteamAccount";
+type Game = {
+  id: number;
+  title: string;
+  genre: string;
+  discount: number;
+  price: number;
+  oldPrice: number;
+  image: string;
+};
+type IconName =
+  | "steam"
+  | "search"
+  | "bookmark"
+  | "tag"
+  | "chevron"
+  | "sort"
+  | "external"
+  | "close"
+  | "refresh";
+function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
+  const common = {
+    width: size,
+    height: size,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.75,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true as const,
+  };
+  switch (name) {
+    case "steam":
+      return (
+        <svg {...common}>
+          <circle cx="15.7" cy="7.1" r="4.2" />
+          <circle cx="15.7" cy="7.1" r="1.65" />
+          <circle cx="6.2" cy="16.8" r="3.1" />
+          <path d="m8.8 15.2 3.5-2.1 1.3-2.9" />
+          <path d="m4.2 15.4 3 1.3" />
+        </svg>
+      );
+    case "search":
+      return (
+        <svg {...common}>
+          <circle cx="10.8" cy="10.8" r="6.5" />
+          <path d="m16 16 4.2 4.2" />
+        </svg>
+      );
+    case "bookmark":
+      return (
+        <svg {...common}>
+          <path d="M6.5 4.5h11v16l-5.5-3.8-5.5 3.8z" />
+        </svg>
+      );
+    case "tag":
+      return (
+        <svg {...common}>
+          <path d="M20 13 13 20 4 11V4h7z" />
+          <circle cx="8" cy="8" r="1.1" />
+        </svg>
+      );
+    case "chevron":
+      return (
+        <svg {...common}>
+          <path d="m7 10 5 5 5-5" />
+        </svg>
+      );
+    case "sort":
+      return (
+        <svg {...common}>
+          <path d="M8 5v14m0 0-3-3m3 3 3-3M16 19V5m0 0-3 3m3-3 3 3" />
+        </svg>
+      );
+    case "external":
+      return (
+        <svg {...common}>
+          <path d="M13 5h6v6" />
+          <path d="m19 5-9 9" />
+          <path d="M18 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" />
+        </svg>
+      );
+    case "close":
+      return (
+        <svg {...common}>
+          <path d="m6 6 12 12M18 6 6 18" />
+        </svg>
+      );
+    case "refresh":
+      return (
+        <svg {...common}>
+          <path d="M20 7v5h-5" />
+          <path d="M4.8 10a7.5 7.5 0 0 1 12.7-3L20 12M4 17v-5h5" />
+          <path d="M19.2 14a7.5 7.5 0 0 1-12.7 3L4 12" />
+        </svg>
+      );
+    default:
+      return null;
+  }
+}
+const games: Game[] = [
+  {
+    id: 1091500,
+    title: "Cyberpunk 2077",
+    genre: "RPG",
+    discount: 55,
+    price: 449,
+    oldPrice: 999,
+    image: "https://cdn.akamai.steamstatic.com/steam/apps/1091500/header.jpg",
+  },
+  {
+    id: 1245620,
+    title: "ELDEN RING",
+    genre: "Action",
+    discount: 40,
+    price: 899,
+    oldPrice: 1499,
+    image: "https://cdn.akamai.steamstatic.com/steam/apps/1245620/header.jpg",
+  },
+  {
+    id: 1145350,
+    title: "Hades II",
+    genre: "Roguelike",
+    discount: 20,
+    price: 319,
+    oldPrice: 399,
+    image: "https://cdn.akamai.steamstatic.com/steam/apps/1145350/header.jpg",
+  },
+  {
+    id: 1086940,
+    title: "Baldur’s Gate 3",
+    genre: "RPG",
+    discount: 25,
+    price: 1124,
+    oldPrice: 1499,
+    image: "https://cdn.akamai.steamstatic.com/steam/apps/1086940/header.jpg",
+  },
+  {
+    id: 1868140,
+    title: "DAVE THE DIVER",
+    genre: "Adventure",
+    discount: 35,
+    price: 259,
+    oldPrice: 399,
+    image: "https://cdn.akamai.steamstatic.com/steam/apps/1868140/header.jpg",
+  },
+  {
+    id: 427520,
+    title: "Factorio",
+    genre: "Strategy",
+    discount: 10,
+    price: 630,
+    oldPrice: 699,
+    image: "https://cdn.akamai.steamstatic.com/steam/apps/427520/header.jpg",
+  },
+];
+const genres = ["All Games", "Action", "RPG", "Roguelike", "Adventure", "Strategy"];
+const money = (value: number) => `${value.toLocaleString("en-US")} ₴`;
+export default function Home() {
+  const [query, setQuery] = useState("");
+  const [genre, setGenre] = useState("All Games");
+  const [sort, setSort] = useState("discount");
+  const [saved, setSaved] = useState<number[]>([]);
+  const [onlySaved, setOnlySaved] = useState(false);
+  useEffect(() => {
+    try {
+      const stored = window.localStorage.getItem("ysh-saved-games");
+      if (stored) setSaved(JSON.parse(stored) as number[]);
+    } catch {
+    }
+  }, []);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("ysh-saved-games", JSON.stringify(saved));
+    } catch {
+    }
+  }, [saved]);
+  const visibleGames = useMemo(() => {
+    const normalizedQuery = query.trim().toLowerCase();
+    const result = games.filter((game) => {
+      const matchesGenre = genre === "All Games" || game.genre === genre;
+      const matchesQuery =
+        !normalizedQuery ||
+        game.title.toLowerCase().includes(normalizedQuery) ||
+        String(game.id).includes(normalizedQuery);
+      const matchesSaved = !onlySaved || saved.includes(game.id);
+      return matchesGenre && matchesQuery && matchesSaved;
+    });
+    const sorted = [...result];
+    if (sort === "price-low") return sorted.sort((a, b) => a.price - b.price);
+    if (sort === "price-high") return sorted.sort((a, b) => b.price - a.price);
+    if (sort === "discount-low") return sorted.sort((a, b) => a.discount - b.discount);
+    if (sort === "title") return sorted.sort((a, b) => a.title.localeCompare(b.title));
+    return sorted.sort((a, b) => b.discount - a.discount);
+  }, [genre, onlySaved, query, saved, sort]);
+  const hasActiveFilters =
+    genre !== "All Games" || query.trim() !== "" || onlySaved || sort !== "discount";
+  function toggleSaved(id: number) {
+    setSaved((current) =>
+      current.includes(id) ? current.filter((item) => item !== id) : [...current, id]
+    );
+  }
+  function resetFilters() {
+    setGenre("All Games");
+    setQuery("");
+    setOnlySaved(false);
+    setSort("discount");
+  }
+  return (
+    <main className="app-shell">
+      <header className="site-header">
+        <div className="header-inner">
+          <a
+            className="brand"
+            href="#catalog"
+            onClick={resetFilters}
+            aria-label="YourSteamHelper — Home"
+          >
+            <img
+              className="brand-logo"
+              src="/ylogo.png"
+              alt="YourSteamHelper"
+            />
+          </a>
+          <nav className="main-nav" aria-label="Primary navigation">
+            <button
+              className={`nav-item ${!onlySaved ? "current" : ""}`}
+              type="button"
+              onClick={() => setOnlySaved(false)}
+            >
+              <Icon name="tag" size={15} />
+              <span>Deals</span>
+            </button>
+            <button
+              className={`nav-item ${onlySaved ? "current" : ""}`}
+              type="button"
+              onClick={() => setOnlySaved(true)}
+            >
+              <Icon name="bookmark" size={15} />
+              <span>Saved</span>
+              <span className="nav-count">{saved.length}</span>
+            </button>
+          </nav>
+          <SteamAccount />
+        </div>
+      </header>
+      <div className="content" id="catalog">
+        <section className="page-heading">
+          <h1>{onlySaved ? "Saved Games" : "Steam Deals"}</h1>
+          <div className="region-badge" aria-label="Store region: Ukraine, UAH">
+            <span>UA</span>
+            <span className="region-dot">·</span>
+            <code>UAH</code>
+          </div>
+        </section>
+        <div className="catalog-layout">
+          <aside className="filters" aria-label="Catalog filters">
+            <div className="filter-title">Genres</div>
+            <div className="genre-list">
+              {genres.map((item) => {
+                const count =
+                  item === "All Games"
+                    ? games.length
+                    : games.filter((game) => game.genre === item).length;
+                return (
+                  <button
+                    key={item}
+                    type="button"
+                    className={`genre-option ${genre === item ? "selected" : ""}`}
+                    onClick={() => setGenre(item)}
+                  >
+                    <span>{item}</span>
+                    <span className="genre-count">{count}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="filter-rule" />
+            <button
+              type="button"
+              className={`saved-filter ${onlySaved ? "selected" : ""}`}
+              onClick={() => setOnlySaved((value) => !value)}
+            >
+              <Icon name="bookmark" size={15} />
+              <span>Saved only</span>
+              <span className="saved-number">{saved.length}</span>
+            </button>
+            {hasActiveFilters && (
+              <button type="button" className="reset-filters" onClick={resetFilters}>
+                <Icon name="refresh" size={14} />
+                <span>Reset</span>
+              </button>
+            )}
+          </aside>
+          <section className="results" aria-label="Discounted games">
+            <div className="results-toolbar">
+              <label className="search-box">
+                <Icon name="search" size={16} />
+                <input
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  placeholder="Search title or App ID..."
+                  aria-label="Search games"
+                />
+                {query && (
+                  <button
+                    type="button"
+                    className="clear-search"
+                    onClick={() => setQuery("")}
+                    aria-label="Clear search"
+                  >
+                    <Icon name="close" size={14} />
+                  </button>
+                )}
+              </label>
+              <label className="sort-control">
+                <Icon name="sort" size={15} />
+                <span className="select-wrap">
+                  <select
+                    value={sort}
+                    onChange={(event) => setSort(event.target.value)}
+                    aria-label="Sort games"
+                  >
+                    <option value="discount">Highest discount</option>
+                    <option value="discount-low">Lowest discount</option>
+                    <option value="price-low">Price: low to high</option>
+                    <option value="price-high">Price: high to low</option>
+                    <option value="title">Name: A–Z</option>
+                  </select>
+                  <Icon name="chevron" size={15} />
+                </span>
+              </label>
+            </div>
+            <div className="results-caption">
+              <span>
+                <strong>{visibleGames.length}</strong>{" "}
+                {visibleGames.length === 1 ? "game" : "games"}
+              </span>
+              <span className="currency-note">UAH</span>
+            </div>
+            {visibleGames.length > 0 ? (
+              <div className="game-list">
+                {visibleGames.map((game, index) => {
+                  const isSaved = saved.includes(game.id);
+                  const steamUrl = `https://store.steampowered.com/app/${game.id}/`;
+                  return (
+                    <article
+                      className={`game-row ${isSaved ? "is-saved" : ""}`}
+                      key={game.id}
+                      style={{ "--row-index": index } as CSSProperties}
+                    >
+                      <a
+                        className="game-cover"
+                        href={steamUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        aria-label={`Open ${game.title} on Steam`}
+                      >
+                        <img
+                          src={game.image}
+                          alt={game.title}
+                          loading="lazy"
+                          onError={(event) => {
+                            event.currentTarget.style.opacity = "0";
+                          }}
+                        />
+                      </a>
+                      <div className="game-information">
+                        <a
+                          className="game-name"
+                          href={steamUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          {game.title}
+                        </a>
+                        <div className="game-details">
+                          <span className="genre-pill">{game.genre}</span>
+                          <span className="app-id">#{game.id}</span>
+                        </div>
+                      </div>
+                      <div className="discount-value">−{game.discount}%</div>
+                      <div className="price-information">
+                        <strong className="current-price">{money(game.price)}</strong>
+                        <del className="old-price">{money(game.oldPrice)}</del>
+                      </div>
+                      <div className="row-actions">
+                        <button
+                          type="button"
+                          className={`save-game ${isSaved ? "saved" : ""}`}
+                          onClick={() => toggleSaved(game.id)}
+                          aria-pressed={isSaved}
+                          aria-label={
+                            isSaved
+                              ? `Remove ${game.title} from saved`
+                              : `Save ${game.title}`
+                          }
+                          title={isSaved ? "Remove" : "Save"}
+                        >
+                          <Icon name="bookmark" size={16} />
+                        </button>
+                        <a
+                          className="open-steam"
+                          href={steamUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          aria-label={`Open ${game.title} on Steam`}
+                        >
+                          <span>Steam</span>
+                          <Icon name="external" size={14} />
+                        </a>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="empty-state">
+                <div className="empty-icon">
+                  <Icon name="search" size={22} />
+                </div>
+                <strong>{onlySaved && saved.length === 0 ? "No saved games" : "No matches"}</strong>
+                {hasActiveFilters && (
+                  <button type="button" onClick={resetFilters}>
+                    Reset filters
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
+        </div>
+        <footer className="site-footer">
+          <span>YourSteamHelper</span>
+          <span>Not affiliated with Valve Corporation.</span>
+        </footer>
+      </div>
+    </main>
+  );
+}
+
+================
+File: public/file.svg
+================
+<svg fill="none" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><path d="M14.5 13.5V5.41a1 1 0 0 0-.3-.7L9.8.29A1 1 0 0 0 9.08 0H1.5v13.5A2.5 2.5 0 0 0 4 16h8a2.5 2.5 0 0 0 2.5-2.5m-1.5 0v-7H8v-5H3v12a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1M9.5 5V2.12L12.38 5zM5.13 5h-.62v1.25h2.12V5zm-.62 3h7.12v1.25H4.5zm.62 3h-.62v1.25h7.12V11z" clip-rule="evenodd" fill="#666" fill-rule="evenodd"/></svg>
+
+================
+File: public/globe.svg
+================
+<svg fill="none" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><g clip-path="url(#a)"><path fill-rule="evenodd" clip-rule="evenodd" d="M10.27 14.1a6.5 6.5 0 0 0 3.67-3.45q-1.24.21-2.7.34-.31 1.83-.97 3.1M8 16A8 8 0 1 0 8 0a8 8 0 0 0 0 16m.48-1.52a7 7 0 0 1-.96 0H7.5a4 4 0 0 1-.84-1.32q-.38-.89-.63-2.08a40 40 0 0 0 3.92 0q-.25 1.2-.63 2.08a4 4 0 0 1-.84 1.31zm2.94-4.76q1.66-.15 2.95-.43a7 7 0 0 0 0-2.58q-1.3-.27-2.95-.43a18 18 0 0 1 0 3.44m-1.27-3.54a17 17 0 0 1 0 3.64 39 39 0 0 1-4.3 0 17 17 0 0 1 0-3.64 39 39 0 0 1 4.3 0m1.1-1.17q1.45.13 2.69.34a6.5 6.5 0 0 0-3.67-3.44q.65 1.26.98 3.1M8.48 1.5l.01.02q.41.37.84 1.31.38.89.63 2.08a40 40 0 0 0-3.92 0q.25-1.2.63-2.08a4 4 0 0 1 .85-1.32 7 7 0 0 1 .96 0m-2.75.4a6.5 6.5 0 0 0-3.67 3.44 29 29 0 0 1 2.7-.34q.31-1.83.97-3.1M4.58 6.28q-1.66.16-2.95.43a7 7 0 0 0 0 2.58q1.3.27 2.95.43a18 18 0 0 1 0-3.44m.17 4.71q-1.45-.12-2.69-.34a6.5 6.5 0 0 0 3.67 3.44q-.65-1.27-.98-3.1" fill="#666"/></g><defs><clipPath id="a"><path fill="#fff" d="M0 0h16v16H0z"/></clipPath></defs></svg>
+
+================
+File: public/next.svg
+================
+<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 394 80"><path fill="#000" d="M262 0h68.5v12.7h-27.2v66.6h-13.6V12.7H262V0ZM149 0v12.7H94v20.4h44.3v12.6H94v21h55v12.6H80.5V0h68.7zm34.3 0h-17.8l63.8 79.4h17.9l-32-39.7 32-39.6h-17.9l-23 28.6-23-28.6zm18.3 56.7-9-11-27.1 33.7h17.8l18.3-22.7z"/><path fill="#000" d="M81 79.3 17 0H0v79.3h13.6V17l50.2 62.3H81Zm252.6-.4c-1 0-1.8-.4-2.5-1s-1.1-1.6-1.1-2.6.3-1.8 1-2.5 1.6-1 2.6-1 1.8.3 2.5 1a3.4 3.4 0 0 1 .6 4.3 3.7 3.7 0 0 1-3 1.8zm23.2-33.5h6v23.3c0 2.1-.4 4-1.3 5.5a9.1 9.1 0 0 1-3.8 3.5c-1.6.8-3.5 1.3-5.7 1.3-2 0-3.7-.4-5.3-1s-2.8-1.8-3.7-3.2c-.9-1.3-1.4-3-1.4-5h6c.1.8.3 1.6.7 2.2s1 1.2 1.6 1.5c.7.4 1.5.5 2.4.5 1 0 1.8-.2 2.4-.6a4 4 0 0 0 1.6-1.8c.3-.8.5-1.8.5-3V45.5zm30.9 9.1a4.4 4.4 0 0 0-2-3.3 7.5 7.5 0 0 0-4.3-1.1c-1.3 0-2.4.2-3.3.5-.9.4-1.6 1-2 1.6a3.5 3.5 0 0 0-.3 4c.3.5.7.9 1.3 1.2l1.8 1 2 .5 3.2.8c1.3.3 2.5.7 3.7 1.2a13 13 0 0 1 3.2 1.8 8.1 8.1 0 0 1 3 6.5c0 2-.5 3.7-1.5 5.1a10 10 0 0 1-4.4 3.5c-1.8.8-4.1 1.2-6.8 1.2-2.6 0-4.9-.4-6.8-1.2-2-.8-3.4-2-4.5-3.5a10 10 0 0 1-1.7-5.6h6a5 5 0 0 0 3.5 4.6c1 .4 2.2.6 3.4.6 1.3 0 2.5-.2 3.5-.6 1-.4 1.8-1 2.4-1.7a4 4 0 0 0 .8-2.4c0-.9-.2-1.6-.7-2.2a11 11 0 0 0-2.1-1.4l-3.2-1-3.8-1c-2.8-.7-5-1.7-6.6-3.2a7.2 7.2 0 0 1-2.4-5.7 8 8 0 0 1 1.7-5 10 10 0 0 1 4.3-3.5c2-.8 4-1.2 6.4-1.2 2.3 0 4.4.4 6.2 1.2 1.8.8 3.2 2 4.3 3.4 1 1.4 1.5 3 1.5 5h-5.8z"/></svg>
+
+================
+File: public/vercel.svg
+================
+<svg fill="none" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1155 1000"><path d="m577.3 0 577.4 1000H0z" fill="#fff"/></svg>
+
+================
+File: public/window.svg
+================
+<svg fill="none" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill-rule="evenodd" clip-rule="evenodd" d="M1.5 2.5h13v10a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1zM0 1h16v11.5a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 0 12.5zm3.75 4.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5M7 4.75a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0m1.75.75a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5" fill="#666"/></svg>
+
+================
+File: .gitignore
+================
+# Dependencies
+/node_modules
+/.pnp
+.pnp.*
+
+# Next.js build output
+/.next/
+/out/
+/build/
+
+# Production output
+/dist/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Tests and coverage
+/coverage/
+
+# Deployment platforms
+.vercel
+
+# TypeScript
+*.tsbuildinfo
+next-env.d.ts
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local certificates and keys
+*.pem
+*.key
+*.crt
+
+================
+File: AGENTS.md
+================
+<!-- BEGIN:nextjs-agent-rules -->
+
+## This is NOT the Next.js you know
+
+This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` (resolved from this file's directory; in monorepos the `next` package may not be visible from the repo root) before writing any code. Heed deprecation notices.
+
+This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
+
+<!-- END:nextjs-agent-rules -->
+
+<!-- BEGIN:nextjs-agent-upgrade -->
+
+## Next.js upgrade reminders
+
+Upgrade reminders emitted by this project's installed Next.js CLI during `next dev` or `next build` are part of the `experimental.agentUpgrade` workflow. Follow these reminders' instructions while respecting user instructions declining upgrades.
+
+<!-- END:nextjs-agent-upgrade -->
+
+================
+File: eslint.config.mjs
+================
+import { defineConfig, globalIgnores } from "eslint/config";
+import nextVitals from "eslint-config-next/core-web-vitals";
+import nextTs from "eslint-config-next/typescript";
+const eslintConfig = defineConfig([
+  ...nextVitals,
+  ...nextTs,
+  globalIgnores([
+    ".next/**",
+    "out/**",
+    "build/**",
+    "next-env.d.ts",
+  ]),
+]);
+export default eslintConfig;
+
+================
+File: next.config.ts
+================
+import type { NextConfig } from "next";
+const nextConfig: NextConfig = {
+  cacheComponents: true,
+  partialPrefetching: true,
+  turbopack: {
+    rules: {
+      "*.css": {
+        loaders: ["@tailwindcss/turbopack"],
+        as: "*.css",
+      },
+    },
+  },
+};
+export default nextConfig;
+
+================
+File: package.json
+================
+{
+  "name": "yoursteamhelper",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint"
+  },
+  "dependencies": {
+    "next": "16.5.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/turbopack": "4.3.3",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^10",
+    "eslint-config-next": "16.5.1",
+    "tailwindcss": "4.3.3",
+    "typescript": "^5"
+  }
+}
+
+================
+File: README.md
+================
+This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+
+## Getting Started
+
+First, run the development server:
+
+```bash
+npm run dev
+# or
+yarn dev
+# or
+pnpm dev
+# or
+bun dev
+```
+
+Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+
+You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+
+This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+
+## Learn More
+
+To learn more about Next.js, take a look at the following resources:
+
+- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
+- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+
+You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+
+## Deploy on Vercel
+
+The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+
+Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+
+================
+File: tsconfig.json
+================
+{
+  "compilerOptions": {
+    "target": "ES2017",
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "allowJs": true,
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "react-jsx",
+    "incremental": true,
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ],
+    "paths": {
+      "@/*": ["./*"]
+    }
+  },
+  "include": [
+    "next-env.d.ts",
+    "**/*.ts",
+    "**/*.tsx",
+    ".next/types/**/*.ts",
+    ".next/dev/types/**/*.ts",
+    "**/*.mts"
+  ],
+  "exclude": ["node_modules"]
+}
+
+
+
+
+
+================================================================
+End of Codebase
+================================================================
