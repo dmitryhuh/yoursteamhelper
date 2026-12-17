@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { DEFAULT_CC, isValidCc } from "@/lib/regions";
 import { fetchDeals } from "@/lib/steam-store";
 
+export const maxDuration = 60;
+
 export async function GET(request: NextRequest) {
   const raw = request.nextUrl.searchParams.get("cc");
   const cc = isValidCc(raw) ? raw : DEFAULT_CC;

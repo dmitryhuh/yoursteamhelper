@@ -28,6 +28,8 @@ const SORTS = [
   { value: "price-high", label: "Price: high to low" },
   { value: "discount-low", label: "Lowest discount" },
   { value: "title", label: "Name: A–Z" },
+  { value: "relevance", label: "Most popular" },
+  
 ] as const;
 type SortKey = (typeof SORTS)[number]["value"];
 
@@ -52,7 +54,7 @@ export default function DealsPage() {
   const [query, setQuery] = useState("");
   const [minDiscount, setMinDiscount] = useState(0);
   const [platform, setPlatform] = useState<Platform>("all");
-  const [sort, setSort] = useState<SortKey>("discount");
+  const [sort, setSort] = useState<SortKey>("relevance");
   const [limit, setLimit] = useState(PAGE_SIZE);
   const [compareGame, setCompareGame] = useState<{ id: number; title: string } | null>(null);
   const [authError, setAuthError] = useState("");

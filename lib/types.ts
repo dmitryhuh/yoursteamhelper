@@ -10,7 +10,8 @@ export type Deal = {
   windows?: boolean;
   mac?: boolean;
   linux?: boolean;
-  image?: string; // реальный адрес обложки из ленты Steam (у новых игр путь с хешем)
+  image?: string;
+  rank?: number; // реальный адрес обложки из ленты Steam (у новых игр путь с хешем)
 };
 
 export type DealsResponse = {

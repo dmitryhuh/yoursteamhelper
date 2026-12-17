@@ -117,27 +117,46 @@ async function fetchFeaturedDeals(cc: string): Promise<Deal[]> {
 }
 
 const SEARCH_PAGE_SIZE = 100;
-const SEARCH_PAGES = 6; // до 600 игр со скидкой; поменяй число, чтобы получить больше/меньше
+const SEARCH_MAX = 2500; // максимум игр со скидкой; поменяйте при желании
+const SEARCH_BATCH = 4;  // сколько страниц тянем параллельно (чтобы не получить 429)
 
-/** Полный каталог скидок: поиск Steam (specials=1), только игры (category1=998), по рейтингу отзывов. */
+type SearchPage = { results_html?: string; total_count?: number };
+
+function fetchSearchPage(cc: string, start: number): Promise<SearchPage> {
+  return getJson<SearchPage>(
+    `${STORE}/search/results/?query=&start=${start}&count=${SEARCH_PAGE_SIZE}` +
+      `&specials=1&category1=998&sort_by=Reviews_DESC&cc=${cc}&l=english&infinite=1`,
+    15_000
+  );
+}
+
+/** Каталог скидок: сначала первая страница (узнаём total_count), затем остальные пачками. */
 async function fetchSearchDeals(cc: string): Promise<Deal[]> {
   const currency = getRegion(cc).currency;
-  const pages = await Promise.allSettled(
-    Array.from({ length: SEARCH_PAGES }, (_, index) =>
-      getJson<{ results_html?: string }>(
-        `${STORE}/search/results/?query=&start=${index * SEARCH_PAGE_SIZE}&count=${SEARCH_PAGE_SIZE}` +
-          `&specials=1&category1=998&sort_by=Reviews_DESC&cc=${cc}&l=english&infinite=1`,
-        15_000
-      )
-    )
+
+  const first = await fetchSearchPage(cc, 0); // если упадёт, ошибку обработает вызывающий код
+  const total = Math.min(
+    typeof first.total_count === "number" ? first.total_count : SEARCH_PAGE_SIZE,
+    SEARCH_MAX
   );
 
-  if (pages.every((page) => page.status === "rejected")) throw new UpstreamError("search_unavailable");
+  const pages: SearchPage[] = [first];
+  const starts: number[] = [];
+  for (let start = SEARCH_PAGE_SIZE; start < total; start += SEARCH_PAGE_SIZE) starts.push(start);
+
+  for (let i = 0; i < starts.length; i += SEARCH_BATCH) {
+    const settled = await Promise.allSettled(
+      starts.slice(i, i + SEARCH_BATCH).map((start) => fetchSearchPage(cc, start))
+    );
+    for (const result of settled) {
+      if (result.status === "fulfilled") pages.push(result.value);
+    }
+  }
 
   const deals: Deal[] = [];
   for (const page of pages) {
-    if (page.status === "fulfilled" && typeof page.value.results_html === "string") {
-      deals.push(...parseSearchHtml(page.value.results_html, currency));
+    if (typeof page.results_html === "string") {
+      deals.push(...parseSearchHtml(page.results_html, currency));
     }
   }
   return deals;
@@ -204,7 +223,12 @@ export function fetchDeals(cc: string): Promise<DealsResult> {
       throw new UpstreamError("deals_unavailable");
     }
 
-    const deals = [...byId.values()];
+        // Ранг = место в выдаче Steam (по отзывам). Игры только из ленты без места идут в конец.
+    const rankById = new Map(search.map((deal, index) => [deal.id, index]));
+    const deals = [...byId.values()].map((deal) => ({
+      ...deal,
+      rank: rankById.get(deal.id) ?? 100_000,
+    }));
     return {
       deals,
       source: liveCount > 0 ? "live" : "curated",
