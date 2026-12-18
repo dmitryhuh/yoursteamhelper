@@ -117,7 +117,7 @@ async function fetchFeaturedDeals(cc: string): Promise<Deal[]> {
 }
 
 const SEARCH_PAGE_SIZE = 100;
-const SEARCH_MAX = 2500; // максимум игр со скидкой; поменяйте при желании
+const SEARCH_MAX = 4000; // максимум игр со скидкой; поменяйте при желании
 const SEARCH_BATCH = 4;  // сколько страниц тянем параллельно (чтобы не получить 429)
 
 type SearchPage = { results_html?: string; total_count?: number };
